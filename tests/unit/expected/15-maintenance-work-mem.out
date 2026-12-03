@@ -1,0 +1,6 @@
+== 64MB, budget 8, cap 2
+builds with 2 workers: 1, with 1: 1
+set 192 MB: 1, set 128 MB: 1
+set 64 MB: yes, set 1 GB: 0
+== default
+set 1 GB: yes, set 64 MB: 0

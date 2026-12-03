@@ -60,7 +60,7 @@ psql -d "${PGCOPYDB_TARGET_PGURI}" -c "select pg_reload_conf()"
 
 grep -q "the target has max_parallel_workers 1" /tmp/clone.log
 
-most=$(sed -nE 's/.*\(([0-9]+) parallel workers?\)$/\1/p' /tmp/clone.log \
+most=$(sed -nE 's/.*\(([0-9]+) parallel workers?[,)].*$/\1/p' /tmp/clone.log \
            | sort -n | tail -1)
 if [ "${most:-0}" -ne 1 ]
 then

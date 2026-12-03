@@ -41,6 +41,7 @@
 	"  --split-max-parts             Maximum number of jobs for Same-table concurrency \n" \
 	"  --index-cpus                  CPUs for one table's index builds, shared as parallel workers\n" \
 	"  --index-max-workers-per-build Maximum parallel workers for one index build\n" \
+	"  --maintenance-work-mem        maintenance_work_mem per target process (default 1GB)\n" \
 	"  --estimate-table-sizes        Allow using estimates for relation sizes\n" \
 	"  --drop-if-exists              On the target database, clean-up from a previous run first\n" \
 	"  --roles                       Also copy roles found on source to target\n" \

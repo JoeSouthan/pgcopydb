@@ -221,6 +221,7 @@ cli_copydb_getenv(CopyDBOptions *options)
 	options->splitTablesLargerThan.bytes = DEFAULT_SPLIT_TABLES_LARGER_THAN;
 	options->indexCpus = DEFAULT_INDEX_CPUS;
 	options->indexMaxWorkersPerBuild = DEFAULT_INDEX_MAX_WORKERS_PER_BUILD;
+	options->maintenanceWorkMem = DEFAULT_MAINTENANCE_WORK_MEM;
 
 	EnvParser parsers[] = {
 		{
@@ -335,6 +336,19 @@ cli_copydb_getenv(CopyDBOptions *options)
 	{
 		/* errors have already been logged */
 		++errors;
+	}
+
+	if (env_exists(PGCOPYDB_MAINTENANCE_WORK_MEM))
+	{
+		char bytes[BUFSIZE] = { 0 };
+
+		if (!get_env_copy(PGCOPYDB_MAINTENANCE_WORK_MEM, bytes, sizeof(bytes)) ||
+			!cli_parse_maintenance_work_mem(bytes, &(options->maintenanceWorkMem)))
+		{
+			log_fatal("Failed to parse PGCOPYDB_MAINTENANCE_WORK_MEM: \"%s\"",
+					  bytes);
+			++errors;
+		}
 	}
 
 	/* check --plugin environment variable */
@@ -775,6 +789,7 @@ cli_copy_db_getopts(int argc, char **argv)
 		{ "defer-validate-fks", no_argument, NULL, 1010 },
 		{ "index-cpus", required_argument, NULL, 1011 },
 		{ "index-max-workers-per-build", required_argument, NULL, 1012 },
+		{ "maintenance-work-mem", required_argument, NULL, 1013 },
 		{ "host", required_argument, NULL, 1001 },
 		{ "port", required_argument, NULL, 1002 },
 		{ "version", no_argument, NULL, 'V' },
@@ -1250,6 +1265,20 @@ cli_copy_db_getopts(int argc, char **argv)
 				break;
 			}
 
+			case 1013:      /* --maintenance-work-mem */
+			{
+				if (!cli_parse_maintenance_work_mem(optarg,
+													&options.maintenanceWorkMem))
+				{
+					log_fatal("Failed to parse --maintenance-work-mem: \"%s\"",
+							  optarg);
+					++errors;
+				}
+				log_trace("--maintenance-work-mem %lld",
+						  (long long) options.maintenanceWorkMem);
+				break;
+			}
+
 			case 1010:      /* --defer-validate-fks */
 			{
 				options.deferValidateFKs = true;
@@ -1457,6 +1486,32 @@ cli_parse_bytes_pretty(const char *byteString,
 
 	log_trace("parsed bytes value: %lld", (long long) *bytes);
 	log_trace("pretty printed to : \"%s\"", bytesPretty);
+
+	return true;
+}
+
+
+/*
+ * cli_parse_maintenance_work_mem parses a size such as "4GB" for
+ * --maintenance-work-mem, within the bounds Postgres accepts.
+ */
+bool
+cli_parse_maintenance_work_mem(const char *value, uint64_t *bytes)
+{
+	char pretty[NAMEDATALEN] = { 0 };
+
+	if (!cli_parse_bytes_pretty(value, bytes, pretty, sizeof(pretty)))
+	{
+		/* errors have already been logged */
+		return false;
+	}
+
+	if (*bytes < MIN_MAINTENANCE_WORK_MEM || *bytes > MAX_MAINTENANCE_WORK_MEM)
+	{
+		log_error("maintenance_work_mem must be between 1 MB and 2 TB, got %s",
+				  pretty);
+		return false;
+	}
 
 	return true;
 }

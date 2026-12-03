@@ -58,7 +58,7 @@ clone() {
 
 # workers: "<index> <workers>" per build, in the order they were built
 workers() {
-    sed -nE 's/.*CREATE (UNIQUE )?INDEX (IF NOT EXISTS )?([^ ]+) ON .*\(([0-9]+) parallel workers?\)$/\3 \4/p' "${LOG}"
+    sed -nE 's/.*CREATE (UNIQUE )?INDEX (IF NOT EXISTS )?([^ ]+) ON .*\(([0-9]+) parallel workers?[,)].*$/\3 \4/p' "${LOG}"
 }
 
 total() { workers | awk '{ s += $2 } END { print s + 0 }'; }
