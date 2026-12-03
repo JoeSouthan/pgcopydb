@@ -2245,6 +2245,9 @@ multidb_init_entry(MultiDbEntry *entry, CopyDataSpec *parentSpecs,
 	dbSpecs->lObjectJobs = parentSpecs->lObjectJobs;
 	dbSpecs->splitTablesLargerThan = parentSpecs->splitTablesLargerThan;
 	dbSpecs->splitMaxParts = parentSpecs->splitMaxParts;
+	dbSpecs->indexCpus = parentSpecs->indexCpus;
+	dbSpecs->indexMaxWorkersPerBuild = parentSpecs->indexMaxWorkersPerBuild;
+	dbSpecs->targetMaxParallelWorkers = parentSpecs->targetMaxParallelWorkers;
 	dbSpecs->estimateTableSizes = parentSpecs->estimateTableSizes;
 	dbSpecs->allDatabases = false;  /* per-db context, not the global flag */
 
@@ -2627,6 +2630,9 @@ multidb_init_db_specs(CopyDataSpec *dbSpecs,
 	dbSpecs->lObjectJobs = parent->lObjectJobs;
 	dbSpecs->splitTablesLargerThan = parent->splitTablesLargerThan;
 	dbSpecs->splitMaxParts = parent->splitMaxParts;
+	dbSpecs->indexCpus = parent->indexCpus;
+	dbSpecs->indexMaxWorkersPerBuild = parent->indexMaxWorkersPerBuild;
+	dbSpecs->targetMaxParallelWorkers = parent->targetMaxParallelWorkers;
 	dbSpecs->estimateTableSizes = parent->estimateTableSizes;
 	dbSpecs->extRequirements = parent->extRequirements;
 

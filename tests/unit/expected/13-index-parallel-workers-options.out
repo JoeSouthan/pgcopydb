@@ -1,0 +1,6 @@
+help lists --index-cpus
+help lists --index-max-workers-per-build
+rejected:  --index-cpus -1
+rejected:  --index-max-workers-per-build 0
+rejected: PGCOPYDB_INDEX_CPUS=x 
+rejected: PGCOPYDB_INDEX_MAX_WORKERS_PER_BUILD=0 

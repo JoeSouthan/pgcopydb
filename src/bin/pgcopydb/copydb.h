@@ -345,6 +345,10 @@ typedef struct CopyDataSpec
 	int splitMaxParts;
 	bool estimateTableSizes;
 
+	int indexCpus;                 /* CPUs for one table's index builds */
+	int indexMaxWorkersPerBuild;
+	int targetMaxParallelWorkers;  /* -1 until read from the target */
+
 	Queue preDataQueue;         /* for --all-databases Phase I parallel pre-data */
 	Queue copyQueue;
 	Queue indexQueue;

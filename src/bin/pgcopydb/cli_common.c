@@ -219,6 +219,8 @@ cli_copydb_getenv(CopyDBOptions *options)
 	options->restoreOptions.jobs = DEFAULT_RESTORE_JOBS;
 	options->lObjectJobs = DEFAULT_LARGE_OBJECTS_JOBS;
 	options->splitTablesLargerThan.bytes = DEFAULT_SPLIT_TABLES_LARGER_THAN;
+	options->indexCpus = DEFAULT_INDEX_CPUS;
+	options->indexMaxWorkersPerBuild = DEFAULT_INDEX_MAX_WORKERS_PER_BUILD;
 
 	EnvParser parsers[] = {
 		{
@@ -240,6 +242,14 @@ cli_copydb_getenv(CopyDBOptions *options)
 		{
 			PGCOPYDB_SPLIT_MAX_PARTS, ENV_TYPE_INT,
 			&(options->splitMaxParts), 0, true, 1
+		},
+		{
+			PGCOPYDB_INDEX_CPUS, ENV_TYPE_INT,
+			&(options->indexCpus), 0, true, 0, true, 1024
+		},
+		{
+			PGCOPYDB_INDEX_MAX_WORKERS_PER_BUILD, ENV_TYPE_INT,
+			&(options->indexMaxWorkersPerBuild), 0, true, 1, true, 1024
 		},
 		{
 			PGCOPYDB_ESTIMATE_TABLE_SIZES, ENV_TYPE_BOOL,
@@ -763,6 +773,8 @@ cli_copy_db_getopts(int argc, char **argv)
 		{ "restart-window", required_argument, NULL, 1008 },
 		{ "max-replaydb-size", required_argument, NULL, 1009 },
 		{ "defer-validate-fks", no_argument, NULL, 1010 },
+		{ "index-cpus", required_argument, NULL, 1011 },
+		{ "index-max-workers-per-build", required_argument, NULL, 1012 },
 		{ "host", required_argument, NULL, 1001 },
 		{ "port", required_argument, NULL, 1002 },
 		{ "version", no_argument, NULL, 'V' },
@@ -1207,6 +1219,34 @@ cli_copy_db_getopts(int argc, char **argv)
 
 				log_trace("--max-replaydb-size %llu",
 						  (unsigned long long) options.maxReplayDBSize);
+				break;
+			}
+
+			case 1011:      /* --index-cpus */
+			{
+				if (!stringToInt(optarg, &options.indexCpus) ||
+					options.indexCpus < 0 || options.indexCpus > 1024)
+				{
+					log_fatal("Failed to parse --index-cpus: \"%s\"", optarg);
+					++errors;
+				}
+				log_trace("--index-cpus %d", options.indexCpus);
+				break;
+			}
+
+			case 1012:      /* --index-max-workers-per-build */
+			{
+				if (!stringToInt(optarg, &options.indexMaxWorkersPerBuild) ||
+					options.indexMaxWorkersPerBuild < 1 ||
+					options.indexMaxWorkersPerBuild > 1024)
+				{
+					log_fatal("Failed to parse --index-max-workers-per-build: "
+							  "\"%s\"",
+							  optarg);
+					++errors;
+				}
+				log_trace("--index-max-workers-per-build %d",
+						  options.indexMaxWorkersPerBuild);
 				break;
 			}
 
