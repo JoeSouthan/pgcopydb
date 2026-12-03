@@ -17,6 +17,7 @@
 #include "log.h"
 #include "pidfile.h"
 #include "schema.h"
+#include "index_workers.h"
 #include "signals.h"
 #include "string_utils.h"
 #include "summary.h"
@@ -666,11 +667,24 @@ copydb_table_indexes_are_done(CopyDataSpec *specs,
 }
 
 
+typedef struct IndexQueueEntry
+{
+	uint32_t oid;
+	int64_t bytes;
+	bool builds;                /* copydb_create_index runs CREATE INDEX */
+	bool eligible;              /* may get parallel workers */
+	int workers;
+} IndexQueueEntry;
+
 typedef struct IndexOIDArray
 {
 	int count;
-	uint32_t *array;            /* malloc'ed area */
+	IndexQueueEntry *array;     /* malloc'ed area */
 } IndexOIDArray;
+
+static bool copydb_table_index_workers(CopyDataSpec *specs,
+									   IndexOIDArray *indexArray);
+static int copydb_index_queue_cmp(const void *a, const void *b);
 
 typedef struct QueueTableIndexesContext
 {
@@ -713,7 +727,8 @@ copydb_add_table_indexes(CopyDataSpec *specs, CopyTableDataSpec *tableSpecs)
 	 */
 	int indexCount = tableSpecs->sourceTable->indexCount;
 	indexArray.count = 0;
-	indexArray.array = (uint32_t *) calloc(indexCount, sizeof(uint32_t));
+	indexArray.array =
+		(IndexQueueEntry *) calloc(indexCount, sizeof(IndexQueueEntry));
 
 	if (indexArray.array == NULL)
 	{
@@ -737,6 +752,14 @@ copydb_add_table_indexes(CopyDataSpec *specs, CopyTableDataSpec *tableSpecs)
 		log_error("Failed to send table %s indexes to create index queue, "
 				  "see above for details",
 				  tableSpecs->sourceTable->qname);
+		free(indexArray.array);
+		return false;
+	}
+
+	if (!copydb_table_index_workers(specs, &indexArray))
+	{
+		/* errors have already been logged */
+		free(indexArray.array);
 		return false;
 	}
 
@@ -749,27 +772,135 @@ copydb_add_table_indexes(CopyDataSpec *specs, CopyTableDataSpec *tableSpecs)
 	{
 		QMessage mesg = {
 			.type = QMSG_TYPE_INDEXOID,
-			.data.tp.oid = indexArray.array[i],
+			.data.ix.oid = indexArray.array[i].oid,
+			.data.ix.workers = indexArray.array[i].workers
 		};
 
-		strlcpy(mesg.data.tp.datname,
+		strlcpy(mesg.data.ix.datname,
 				tableSpecs->sourceTable->datname,
-				sizeof(mesg.data.tp.datname));
+				sizeof(mesg.data.ix.datname));
 
-		log_trace("Queueing index [%u] for table %s [%u] db \"%s\"",
-				  mesg.data.tp.oid,
+		log_trace("Queueing index [%u] for table %s [%u] db \"%s\" "
+				  "with %d parallel workers",
+				  mesg.data.ix.oid,
 				  tableSpecs->sourceTable->qname,
 				  tableSpecs->sourceTable->oid,
-				  mesg.data.tp.datname);
+				  mesg.data.ix.datname,
+				  mesg.data.ix.workers);
 
 		if (!queue_send(&(specs->indexQueue), &mesg))
 		{
 			/* errors have already been logged */
+			free(indexArray.array);
 			return false;
 		}
 	}
 
+	free(indexArray.array);
+
 	return true;
+}
+
+
+/*
+ * copydb_table_index_workers shares --index-cpus, less one CPU per index
+ * build, across the table's non-partial index builds as parallel workers,
+ * capped by the target's max_parallel_workers, then orders the array so that
+ * the builds with workers are queued first: they start together and share
+ * their scan of the table.
+ */
+static bool
+copydb_table_index_workers(CopyDataSpec *specs, IndexOIDArray *indexArray)
+{
+	int count = indexArray->count;
+
+	if (specs->indexCpus <= 0 || count == 0)
+	{
+		return true;
+	}
+
+	int builds = 0;
+
+	for (int i = 0; i < count; i++)
+	{
+		if (indexArray->array[i].builds)
+		{
+			++builds;
+		}
+	}
+
+	int workersFree = specs->indexCpus - builds;
+
+	if (specs->targetMaxParallelWorkers >= 0 &&
+		workersFree > specs->targetMaxParallelWorkers)
+	{
+		workersFree = specs->targetMaxParallelWorkers;
+	}
+
+	int64_t *bytes = (int64_t *) calloc(count, sizeof(int64_t));
+	bool *eligible = (bool *) calloc(count, sizeof(bool));
+	int *workers = (int *) calloc(count, sizeof(int));
+
+	if (bytes == NULL || eligible == NULL || workers == NULL)
+	{
+		log_error(ALLOCATION_FAILED_ERROR);
+		free(bytes);
+		free(eligible);
+		free(workers);
+		return false;
+	}
+
+	for (int i = 0; i < count; i++)
+	{
+		bytes[i] = indexArray->array[i].bytes;
+		eligible[i] = indexArray->array[i].eligible;
+	}
+
+	bool success = index_workers_allocate(bytes, eligible, count,
+										  workersFree,
+										  specs->indexMaxWorkersPerBuild,
+										  workers);
+
+	for (int i = 0; success && i < count; i++)
+	{
+		indexArray->array[i].workers = workers[i];
+	}
+
+	free(bytes);
+	free(eligible);
+	free(workers);
+
+	if (success)
+	{
+		qsort(indexArray->array, count, sizeof(IndexQueueEntry),
+			  copydb_index_queue_cmp);
+	}
+
+	return success;
+}
+
+
+/*
+ * copydb_index_queue_cmp orders index builds by parallel workers, then size,
+ * both descending.
+ */
+static int
+copydb_index_queue_cmp(const void *a, const void *b)
+{
+	const IndexQueueEntry *x = (const IndexQueueEntry *) a;
+	const IndexQueueEntry *y = (const IndexQueueEntry *) b;
+
+	if (x->workers != y->workers)
+	{
+		return y->workers - x->workers;
+	}
+
+	if (x->bytes != y->bytes)
+	{
+		return y->bytes > x->bytes ? 1 : -1;
+	}
+
+	return 0;
 }
 
 
@@ -782,7 +913,20 @@ copydb_add_table_indexes_hook(void *ctx, SourceIndex *index)
 	QueueTableIndexesContext *context = (QueueTableIndexesContext *) ctx;
 	IndexOIDArray *indexArray = context->indexArray;
 
-	indexArray->array[(indexArray->count)++] = index->indexOid;
+	/*
+	 * copydb_create_index only creates the index of a UNIQUE or PRIMARY KEY
+	 * constraint, other constraints build theirs with ALTER TABLE.
+	 */
+	bool builds =
+		index->constraintOid == 0 || index->isPrimary || index->isUnique;
+
+	indexArray->array[(indexArray->count)++] = (IndexQueueEntry) {
+		.oid = index->indexOid,
+		.bytes = index->indexBytes,
+		.builds = builds,
+		.eligible = builds && !index->isPartial,
+		.workers = 0
+	};
 
 	return true;
 }
@@ -898,7 +1042,8 @@ copydb_copy_all_indexes_hook(void *ctx, SourceIndex *index)
 
 	QMessage mesg = {
 		.type = QMSG_TYPE_INDEXOID,
-		.data.oid = index->indexOid
+		.data.ix.oid = index->indexOid,
+		.data.ix.workers = 0
 	};
 
 	log_trace("Queueing index %s [%u]", index->indexQname, index->indexOid);
