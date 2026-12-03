@@ -121,6 +121,13 @@ copydb_process_table_data(CopyDataSpec *specs)
 		return false;
 	}
 
+	/* before the COPY processes that queue the index builds are started */
+	if (!copydb_read_target_max_parallel_workers(specs))
+	{
+		/* errors have already been logged */
+		return false;
+	}
+
 	/*
 	 * When we have fetch information for zero table then specs->tableJobs is
 	 * zero too and we won't send any STOP message in the index and vacuum

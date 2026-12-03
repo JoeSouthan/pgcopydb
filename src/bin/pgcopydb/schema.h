@@ -257,7 +257,7 @@ typedef struct SourceIndex
 	char *indexColumns;         /* malloc'ed area */
 	char *indexDef;             /* malloc'ed area */
 
-	int64_t indexBytes;         /* pg_relation_size() on the source, 0 when unknown */
+	int64_t indexBytes;         /* pg_relation_size() on the source, -1 when unknown */
 	bool isPartial;             /* the index has a WHERE predicate */
 
 	uint32_t constraintOid;

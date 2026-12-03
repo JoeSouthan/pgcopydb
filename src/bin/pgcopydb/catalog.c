@@ -6990,8 +6990,10 @@ catalog_s_index_fetch(SQLiteQuery *query)
 				bytes);
 	}
 
-	/* NULL in a catalog upgraded from an older pgcopydb */
-	index->indexBytes = sqlite3_column_int64(query->ppStmt, 18);
+	/* NULL in a catalog upgraded from an older pgcopydb: size unknown */
+	index->indexBytes = sqlite3_column_type(query->ppStmt, 18) == SQLITE_NULL
+						? -1
+						: sqlite3_column_int64(query->ppStmt, 18);
 	index->isPartial = sqlite3_column_int(query->ppStmt, 19) == 1;
 
 	/* constraint */
