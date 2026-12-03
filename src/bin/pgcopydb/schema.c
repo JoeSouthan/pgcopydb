@@ -3651,9 +3651,9 @@ getIndexArray(void *ctx, PGresult *result)
 	SourceIndexArrayContext *context = (SourceIndexArrayContext *) ctx;
 	int nTuples = PQntuples(result);
 
-	if (PQnfields(result) != 16)
+	if (PQnfields(result) != 18)
 	{
-		log_error("Query returned %d columns, expected 16", PQnfields(result));
+		log_error("Query returned %d columns, expected 18", PQnfields(result));
 		context->parsedOk = false;
 		return;
 	}
@@ -3988,6 +3988,27 @@ parseCurrentSourceIndex(PGresult *result, int rowNumber, SourceIndex *index)
 				  "the maximum expected is %d (RESTORE_LIST_NAMEDATALEN - 1)",
 				  value, length, RESTORE_LIST_NAMEDATALEN - 1);
 		++errors;
+	}
+
+	/* 17. pg_relation_size() */
+	value = PQgetvalue(result, rowNumber, 16);
+
+	if (!stringToInt64(value, &(index->indexBytes)))
+	{
+		log_error("Invalid index size \"%s\"", value);
+		++errors;
+	}
+
+	/* 18. indpred is not null */
+	value = PQgetvalue(result, rowNumber, 17);
+	if (value == NULL || ((*value != 't') && (*value != 'f')))
+	{
+		log_error("Invalid ispartial value \"%s\"", value);
+		++errors;
+	}
+	else
+	{
+		index->isPartial = (*value) == 't';
 	}
 
 	return errors == 0;
