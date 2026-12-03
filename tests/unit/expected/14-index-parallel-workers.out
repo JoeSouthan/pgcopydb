@@ -1,0 +1,15 @@
+== budget 8, cap 2
+builds: 5, total: 3, max: 2
+largest: 2, partial: 0
+workers first: yes
+set: 2, reset: 3
+rows: 200000, valid indexes: 5
+== budget at the build count
+builds: 5, total: 0
+set: 0
+== default
+builds: 5, total: 0
+set: 0, reset: 0
+rows: 200000, valid indexes: 5
+== pool of 1
+total: 1, largest: 1

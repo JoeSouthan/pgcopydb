@@ -345,6 +345,10 @@ typedef struct CopyDataSpec
 	int splitMaxParts;
 	bool estimateTableSizes;
 
+	int indexCpus;                 /* CPUs for one table's index builds */
+	int indexMaxWorkersPerBuild;
+	int targetMaxParallelWorkers;  /* -1 until read from the target */
+
 	Queue preDataQueue;         /* for --all-databases Phase I parallel pre-data */
 	Queue copyQueue;
 	Queue indexQueue;
@@ -449,7 +453,9 @@ bool copydb_start_index_supervisor(CopyDataSpec *specs, pid_t *pidOut);
 bool copydb_index_supervisor(CopyDataSpec *specs);
 bool copydb_start_index_workers(CopyDataSpec *specs);
 bool copydb_index_worker(CopyDataSpec *specs);
-bool copydb_create_index_by_oid(CopyDataSpec *specs, PGSQL *dst, uint32_t indexOid);
+bool copydb_create_index_by_oid(CopyDataSpec *specs, PGSQL *dst, uint32_t indexOid,
+								int workers);
+bool copydb_read_target_max_parallel_workers(CopyDataSpec *specs);
 
 bool copydb_add_table_indexes(CopyDataSpec *specs,
 							  CopyTableDataSpec *tableSpecs);
@@ -470,7 +476,8 @@ bool copydb_create_fk_constraints(CopyDataSpec *specs);
 bool copydb_create_index(CopyDataSpec *specs,
 						 PGSQL *dst,
 						 SourceIndex *index,
-						 bool ifNotExists);
+						 bool ifNotExists,
+						 int workers);
 
 bool copydb_index_is_being_processed(CopyDataSpec *specs,
 									 CopyIndexSpec *indexSpecs,

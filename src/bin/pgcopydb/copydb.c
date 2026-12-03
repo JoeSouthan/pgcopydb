@@ -541,6 +541,10 @@ copydb_init_specs(CopyDataSpec *specs,
 		.splitMaxParts = options->splitMaxParts,
 		.estimateTableSizes = options->estimateTableSizes,
 
+		.indexCpus = options->indexCpus,
+		.indexMaxWorkersPerBuild = options->indexMaxWorkersPerBuild,
+		.targetMaxParallelWorkers = -1,
+
 		.preDataQueue = { NULL, -1 },
 		.vacuumQueue = { NULL, -1 },
 		.fkValidateQueue = { NULL, -1 },

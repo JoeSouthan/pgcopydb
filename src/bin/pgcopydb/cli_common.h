@@ -58,6 +58,9 @@ typedef struct CopyDBOptions
 	int splitMaxParts;
 	bool estimateTableSizes;
 
+	int indexCpus;
+	int indexMaxWorkersPerBuild;
+
 	RestoreOptions restoreOptions;
 
 	bool roles;

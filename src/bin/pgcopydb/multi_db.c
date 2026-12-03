@@ -1463,6 +1463,13 @@ multidb_global_copy(CopyDataSpec *parentSpecs)
 		}
 	}
 
+	/* copy workers inherit the target's pool size for index builds */
+	if (!copydb_read_target_max_parallel_workers(parentSpecs))
+	{
+		/* errors have already been logged */
+		return false;
+	}
+
 	/*
 	 * Close the global catalog before forking so that no child inherits an
 	 * open SQLite handle (fork-safety).  The caller re-opens it after we
@@ -1949,6 +1956,9 @@ multidb_init_index_entry(MultiDbEntry *entry, CopyDataSpec *parentSpecs,
 	dbSpecs->skipLargeObjects = parentSpecs->skipLargeObjects;
 	dbSpecs->failFast = parentSpecs->failFast;
 	dbSpecs->resume = parentSpecs->resume;
+	dbSpecs->indexCpus = parentSpecs->indexCpus;
+	dbSpecs->indexMaxWorkersPerBuild = parentSpecs->indexMaxWorkersPerBuild;
+	dbSpecs->targetMaxParallelWorkers = parentSpecs->targetMaxParallelWorkers;
 	dbSpecs->allDatabases = false;
 
 	/* queues inherited from parent — index/vacuum workers enqueue into them */
@@ -2245,6 +2255,9 @@ multidb_init_entry(MultiDbEntry *entry, CopyDataSpec *parentSpecs,
 	dbSpecs->lObjectJobs = parentSpecs->lObjectJobs;
 	dbSpecs->splitTablesLargerThan = parentSpecs->splitTablesLargerThan;
 	dbSpecs->splitMaxParts = parentSpecs->splitMaxParts;
+	dbSpecs->indexCpus = parentSpecs->indexCpus;
+	dbSpecs->indexMaxWorkersPerBuild = parentSpecs->indexMaxWorkersPerBuild;
+	dbSpecs->targetMaxParallelWorkers = parentSpecs->targetMaxParallelWorkers;
 	dbSpecs->estimateTableSizes = parentSpecs->estimateTableSizes;
 	dbSpecs->allDatabases = false;  /* per-db context, not the global flag */
 
@@ -2627,6 +2640,9 @@ multidb_init_db_specs(CopyDataSpec *dbSpecs,
 	dbSpecs->lObjectJobs = parent->lObjectJobs;
 	dbSpecs->splitTablesLargerThan = parent->splitTablesLargerThan;
 	dbSpecs->splitMaxParts = parent->splitMaxParts;
+	dbSpecs->indexCpus = parent->indexCpus;
+	dbSpecs->indexMaxWorkersPerBuild = parent->indexMaxWorkersPerBuild;
+	dbSpecs->targetMaxParallelWorkers = parent->targetMaxParallelWorkers;
 	dbSpecs->estimateTableSizes = parent->estimateTableSizes;
 	dbSpecs->extRequirements = parent->extRequirements;
 

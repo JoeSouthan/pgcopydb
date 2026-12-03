@@ -30,6 +30,7 @@
 
 
 static bool catalog_upgrade_source_schema(DatabaseCatalog *catalog);
+static bool catalog_upgrade_s_index(DatabaseCatalog *catalog);
 
 
 /*
@@ -178,7 +179,8 @@ static char *sourceDBcreateTableDDLs[] = {
 	"  oid integer primary key, "
 	"  qname text, nspname text, relname text, restore_list_name text, "
 	"  tableoid references s_table(oid), "
-	"  isprimary bool, isunique bool, columns text, sql text "
+	"  isprimary bool, isunique bool, columns text, sql text, "
+	"  bytes integer, ispartial bool "
 	")",
 
 	"create table s_constraint("
@@ -443,7 +445,8 @@ static char *filterDBcreateTableDDLs[] = {
 	"  oid integer primary key, "
 	"  qname text, nspname text, relname text, restore_list_name text, "
 	"  tableoid references s_table(oid), "
-	"  isprimary bool, isunique bool, columns text, sql text "
+	"  isprimary bool, isunique bool, columns text, sql text, "
+	"  bytes integer, ispartial bool "
 	")",
 
 	"create table s_constraint("
@@ -599,7 +602,8 @@ static char *targetDBcreateTableDDLs[] = {
 	"  oid integer primary key, "
 	"  qname text, nspname text, relname text, restore_list_name text, "
 	"  tableoid integer references s_table(oid), "
-	"  isprimary bool, isunique bool, columns text, sql text "
+	"  isprimary bool, isunique bool, columns text, sql text, "
+	"  bytes integer, ispartial bool "
 	")",
 
 	"create table s_constraint("
@@ -1681,8 +1685,9 @@ catalog_init(DatabaseCatalog *catalog)
 		return true;
 	}
 
-	if (catalog->type == DATABASE_CATALOG_TYPE_SOURCE &&
-		!catalog_upgrade_source_schema(catalog))
+	if ((catalog->type == DATABASE_CATALOG_TYPE_SOURCE &&
+		 !catalog_upgrade_source_schema(catalog)) ||
+		!catalog_upgrade_s_index(catalog))
 	{
 		/* errors have already been logged */
 		sqlite3_close(catalog->db);
@@ -2363,6 +2368,109 @@ catalog_upgrade_source_schema(DatabaseCatalog *catalog)
 	for (int i = 0; success && lacksTables && i < count; i++)
 	{
 		success = catalog_execute(catalog, ddls[i]);
+	}
+
+	if (success)
+	{
+		success = catalog_commit(catalog);
+	}
+	else
+	{
+		(void) catalog_execute(catalog, "ROLLBACK");
+	}
+
+	(void) semaphore_unlock(&(catalog->sema));
+
+	return success;
+}
+
+
+/*
+ * catalog_s_index_lacks_size sets lacksColumns when the catalog has an
+ * s_index table without the bytes and ispartial columns, as written by older
+ * pgcopydb versions.
+ */
+static bool
+catalog_s_index_lacks_size(DatabaseCatalog *catalog, bool *lacksColumns)
+{
+	char *sql =
+		"select exists(select 1 from sqlite_master "
+		"               where type = 'table' and name = 's_index') "
+		"   and not exists(select 1 from pragma_table_info('s_index') "
+		"                   where name = 'bytes')";
+
+	SQLiteQuery query = { 0 };
+
+	if (!catalog_sql_prepare(catalog->db, sql, &query))
+	{
+		/* errors have already been logged */
+		return false;
+	}
+
+	if (catalog_sql_step(&query) != SQLITE_ROW)
+	{
+		log_error("Failed to check the s_index table of \"%s\": %s",
+				  catalog->dbfile,
+				  sqlite3_errmsg(catalog->db));
+		(void) catalog_sql_finalize(&query);
+		return false;
+	}
+
+	*lacksColumns = sqlite3_column_int(query.ppStmt, 0) == 1;
+
+	return catalog_sql_finalize(&query);
+}
+
+
+/*
+ * catalog_upgrade_s_index adds the bytes and ispartial columns to the s_index
+ * table of a catalog written by an older pgcopydb. The columns are left NULL,
+ * which reads as an index of unknown size that is not partial.
+ */
+static bool
+catalog_upgrade_s_index(DatabaseCatalog *catalog)
+{
+	bool lacksColumns = false;
+
+	/* the common case only reads the schema, and takes no lock */
+	if (!catalog_s_index_lacks_size(catalog, &lacksColumns))
+	{
+		/* errors have already been logged */
+		return false;
+	}
+
+	if (!lacksColumns)
+	{
+		return true;
+	}
+
+	if (!semaphore_lock(&(catalog->sema)))
+	{
+		/* errors have already been logged */
+		return false;
+	}
+
+	if (!catalog_begin(catalog, true))
+	{
+		/* errors have already been logged */
+		(void) semaphore_unlock(&(catalog->sema));
+		return false;
+	}
+
+	/* another process might have upgraded the catalog in the meantime */
+	bool success = catalog_s_index_lacks_size(catalog, &lacksColumns);
+
+	if (success && lacksColumns)
+	{
+		log_notice("Adding columns s_index.bytes and s_index.ispartial "
+				   "to \"%s\"",
+				   catalog->dbfile);
+
+		success =
+			catalog_execute(catalog,
+							"alter table s_index add column bytes integer") &&
+			catalog_execute(catalog,
+							"alter table s_index add column ispartial bool");
 	}
 
 	if (success)
@@ -6037,8 +6145,8 @@ catalog_add_s_index(DatabaseCatalog *catalog, SourceIndex *index)
 	char *sql =
 		"insert into s_index("
 		"  oid, qname, nspname, relname, restore_list_name, tableoid, "
-		"  isprimary, isunique, columns, sql) "
-		"values($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)";
+		"  isprimary, isunique, columns, sql, bytes, ispartial) "
+		"values($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)";
 
 	SQLiteQuery query = { 0 };
 
@@ -6066,7 +6174,9 @@ catalog_add_s_index(DatabaseCatalog *catalog, SourceIndex *index)
 		{ BIND_PARAMETER_TYPE_INT, "isunique", index->isUnique ? 1 : 0, NULL },
 
 		{ BIND_PARAMETER_TYPE_TEXT, "columns", 0, index->indexColumns },
-		{ BIND_PARAMETER_TYPE_TEXT, "sql", 0, index->indexDef }
+		{ BIND_PARAMETER_TYPE_TEXT, "sql", 0, index->indexDef },
+		{ BIND_PARAMETER_TYPE_INT64, "bytes", index->indexBytes, NULL },
+		{ BIND_PARAMETER_TYPE_INT, "ispartial", index->isPartial ? 1 : 0, NULL }
 	};
 
 	int count = sizeof(params) / sizeof(params[0]);
@@ -6430,19 +6540,20 @@ catalog_add_s_index_batch(DatabaseCatalog *catalog,
 		appendPQExpBufferStr(&buf,
 							 "insert into s_index("
 							 "oid, qname, nspname, relname, restore_list_name, "
-							 "tableoid, isprimary, isunique, columns, sql) values");
+							 "tableoid, isprimary, isunique, columns, sql, "
+							 "bytes, ispartial) values");
 
 		int paramIdx = 1;
 
 		for (int r = 0; r < rows; r++)
 		{
 			appendPQExpBuffer(&buf,
-							  "%s(?%d,?%d,?%d,?%d,?%d,?%d,?%d,?%d,?%d,?%d)",
+							  "%s(?%d,?%d,?%d,?%d,?%d,?%d,?%d,?%d,?%d,?%d,?%d,?%d)",
 							  r == 0 ? "" : ",",
 							  paramIdx, paramIdx + 1, paramIdx + 2,
 							  paramIdx + 3, paramIdx + 4, paramIdx + 5,
 							  paramIdx + 6, paramIdx + 7, paramIdx + 8,
-							  paramIdx + 9);
+							  paramIdx + 9, paramIdx + 10, paramIdx + 11);
 			paramIdx += CATALOG_INSERT_NCOLS_S_INDEX;
 		}
 
@@ -6481,6 +6592,8 @@ catalog_add_s_index_batch(DatabaseCatalog *catalog,
 			sqlite3_bind_int(stmt, base + 7, idx->isUnique ? 1 : 0);
 			sqlite3_bind_text(stmt, base + 8, idx->indexColumns, -1, SQLITE_STATIC);
 			sqlite3_bind_text(stmt, base + 9, idx->indexDef, -1, SQLITE_STATIC);
+			sqlite3_bind_int64(stmt, base + 10, idx->indexBytes);
+			sqlite3_bind_int(stmt, base + 11, idx->isPartial ? 1 : 0);
 		}
 
 		rc = sqlite3_step(stmt);
@@ -6667,7 +6780,8 @@ catalog_lookup_s_index(DatabaseCatalog *catalog, uint32_t oid, SourceIndex *inde
 		"         i.tableoid, t.qname, t.nspname, t.relname, "
 		"         isprimary, isunique, columns, i.sql, "
 		"         c.oid as constraintoid, conname, "
-		"         condeferrable, condeferred, c.sql as condef"
+		"         condeferrable, condeferred, c.sql as condef, "
+		"         i.bytes, i.ispartial"
 		"    from s_index i "
 		"         join s_table t on t.oid = i.tableoid "
 		"         left join s_constraint c on c.indexoid = i.oid"
@@ -6739,7 +6853,8 @@ catalog_lookup_s_index_by_name(DatabaseCatalog *catalog,
 		"         i.tableoid, t.qname, t.nspname, t.relname, "
 		"         isprimary, isunique, columns, i.sql, "
 		"         c.oid as constraintoid, conname, "
-		"         condeferrable, condeferred, c.sql as condef"
+		"         condeferrable, condeferred, c.sql as condef, "
+		"         i.bytes, i.ispartial"
 		"    from s_index i "
 		"         join s_table t on t.oid = i.tableoid "
 		"         left join s_constraint c on c.indexoid = i.oid"
@@ -6874,6 +6989,12 @@ catalog_s_index_fetch(SQLiteQuery *query)
 				(char *) sqlite3_column_text(query->ppStmt, 12),
 				bytes);
 	}
+
+	/* NULL in a catalog upgraded from an older pgcopydb: size unknown */
+	index->indexBytes = sqlite3_column_type(query->ppStmt, 18) == SQLITE_NULL
+						? -1
+						: sqlite3_column_int64(query->ppStmt, 18);
+	index->isPartial = sqlite3_column_int(query->ppStmt, 19) == 1;
 
 	/* constraint */
 	if (sqlite3_column_type(query->ppStmt, 13) != SQLITE_NULL)
@@ -7068,7 +7189,8 @@ catalog_iter_s_index_init(SourceIndexIterator *iter)
 		"         i.tableoid, t.qname, t.nspname, t.relname, "
 		"         isprimary, isunique, columns, i.sql, "
 		"         c.oid as constraintoid, conname, "
-		"         condeferrable, condeferred, c.sql as condef"
+		"         condeferrable, condeferred, c.sql as condef, "
+		"         i.bytes, i.ispartial"
 		"    from s_index i "
 		"         join s_table t on t.oid = i.tableoid "
 		"		  left join s_table_size ts on ts.oid = i.tableoid"
@@ -7118,7 +7240,8 @@ catalog_iter_s_index_table_init(SourceIndexIterator *iter)
 		"         i.tableoid, t.qname, t.nspname, t.relname, "
 		"         isprimary, isunique, columns, i.sql, "
 		"         c.oid as constraintoid, conname, "
-		"         condeferrable, condeferred, c.sql as condef"
+		"         condeferrable, condeferred, c.sql as condef, "
+		"         i.bytes, i.ispartial"
 		"    from s_index i "
 		"         join s_table t on t.oid = i.tableoid "
 		"         left join s_constraint c on c.indexoid = i.oid "
@@ -11638,7 +11761,8 @@ catalog_iter_s_index_in_progress_init(SourceIndexIterator *iter)
 		"         i.tableoid, t.qname, t.nspname, t.relname, "
 		"         isprimary, isunique, columns, i.sql, "
 		"         c.oid as constraintoid, conname, "
-		"         condeferrable, condeferred, c.sql as condef"
+		"         condeferrable, condeferred, c.sql as condef, "
+		"         i.bytes, i.ispartial"
 		"    from process p "
 		"         join s_index i on p.indexoid = i.oid "
 		"         join s_table t on t.oid = i.tableoid "

@@ -9,6 +9,7 @@ services:
       POSTGRES_HOST_AUTH_METHOD: trust
   target:
     image: postgres:${PGVERSION:-16}
+    command: postgres -c shared_preload_libraries=pg_stat_statements
     expose:
       - 5432
     environment:

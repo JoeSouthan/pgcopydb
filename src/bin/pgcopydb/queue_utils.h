@@ -59,6 +59,14 @@ typedef struct QMessage
 			char datname[NAMEDATALEN]; /* for --all-databases: target database */
 		} tp;
 
+		/* index builds (QMSG_TYPE_INDEXOID), same layout as tp */
+		struct ix
+		{
+			uint32_t oid;
+			int32_t workers;           /* max_parallel_maintenance_workers */
+			char datname[NAMEDATALEN]; /* for --all-databases: target database */
+		} ix;
+
 		/* large objects: oid and owner role (for QMSG_TYPE_BLOBOID) */
 		struct lo
 		{

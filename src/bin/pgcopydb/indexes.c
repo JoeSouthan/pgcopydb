@@ -17,6 +17,7 @@
 #include "log.h"
 #include "pidfile.h"
 #include "schema.h"
+#include "index_workers.h"
 #include "signals.h"
 #include "string_utils.h"
 #include "summary.h"
@@ -348,13 +349,14 @@ copydb_index_worker(CopyDataSpec *specs)
 
 			case QMSG_TYPE_INDEXOID:
 			{
-				uint32_t oid = mesg.data.tp.oid;
+				uint32_t oid = mesg.data.ix.oid;
+				int workers = mesg.data.ix.workers;
 				CopyDataSpec *useSpecs = specs;
 				PGSQL *useDst = &dst;
 
 				if (specs->allDatabases)
 				{
-					const char *datname = mesg.data.tp.datname;
+					const char *datname = mesg.data.ix.datname;
 					MultiDbEntry *entry =
 						multidb_index_context_get_entry(&idxCtx, datname);
 
@@ -390,7 +392,8 @@ copydb_index_worker(CopyDataSpec *specs)
 				 * place.
 				 */
 				bool ok = pgsql_set_gucs(useDst, dstSettings) &&
-						  copydb_create_index_by_oid(useSpecs, useDst, oid);
+						  copydb_create_index_by_oid(useSpecs, useDst, oid,
+													 workers);
 
 				/*
 				 * Keep the connection open when another index is already
@@ -493,7 +496,8 @@ copydb_index_worker(CopyDataSpec *specs)
  * creates the index on the target database.
  */
 bool
-copydb_create_index_by_oid(CopyDataSpec *specs, PGSQL *dst, uint32_t indexOid)
+copydb_create_index_by_oid(CopyDataSpec *specs, PGSQL *dst, uint32_t indexOid,
+						   int workers)
 {
 	DatabaseCatalog *sourceDB = &(specs->catalogs.source);
 
@@ -547,7 +551,7 @@ copydb_create_index_by_oid(CopyDataSpec *specs, PGSQL *dst, uint32_t indexOid)
 	bool ifNotExists =
 		specs->resume || specs->section == DATA_SECTION_INDEXES;
 
-	if (!copydb_create_index(specs, dst, index, ifNotExists))
+	if (!copydb_create_index(specs, dst, index, ifNotExists, workers))
 	{
 		/* errors have already been logged */
 		return false;
@@ -666,11 +670,27 @@ copydb_table_indexes_are_done(CopyDataSpec *specs,
 }
 
 
+typedef struct IndexQueueEntry
+{
+	uint32_t oid;
+	int64_t bytes;
+	bool builds;                /* copydb_create_index runs CREATE INDEX */
+	bool eligible;              /* may get parallel workers */
+	int workers;
+} IndexQueueEntry;
+
 typedef struct IndexOIDArray
 {
 	int count;
-	uint32_t *array;            /* malloc'ed area */
+	IndexQueueEntry *array;     /* malloc'ed area */
 } IndexOIDArray;
+
+static bool copydb_table_index_workers(CopyDataSpec *specs,
+									   IndexOIDArray *indexArray);
+static int copydb_index_queue_cmp(const void *a, const void *b);
+static bool copydb_set_index_build_workers(CopyDataSpec *specs,
+										   PGSQL *dst,
+										   int workers);
 
 typedef struct QueueTableIndexesContext
 {
@@ -713,7 +733,8 @@ copydb_add_table_indexes(CopyDataSpec *specs, CopyTableDataSpec *tableSpecs)
 	 */
 	int indexCount = tableSpecs->sourceTable->indexCount;
 	indexArray.count = 0;
-	indexArray.array = (uint32_t *) calloc(indexCount, sizeof(uint32_t));
+	indexArray.array =
+		(IndexQueueEntry *) calloc(indexCount, sizeof(IndexQueueEntry));
 
 	if (indexArray.array == NULL)
 	{
@@ -737,6 +758,14 @@ copydb_add_table_indexes(CopyDataSpec *specs, CopyTableDataSpec *tableSpecs)
 		log_error("Failed to send table %s indexes to create index queue, "
 				  "see above for details",
 				  tableSpecs->sourceTable->qname);
+		free(indexArray.array);
+		return false;
+	}
+
+	if (!copydb_table_index_workers(specs, &indexArray))
+	{
+		/* errors have already been logged */
+		free(indexArray.array);
 		return false;
 	}
 
@@ -749,27 +778,212 @@ copydb_add_table_indexes(CopyDataSpec *specs, CopyTableDataSpec *tableSpecs)
 	{
 		QMessage mesg = {
 			.type = QMSG_TYPE_INDEXOID,
-			.data.tp.oid = indexArray.array[i],
+			.data.ix.oid = indexArray.array[i].oid,
+			.data.ix.workers = indexArray.array[i].workers
 		};
 
-		strlcpy(mesg.data.tp.datname,
+		strlcpy(mesg.data.ix.datname,
 				tableSpecs->sourceTable->datname,
-				sizeof(mesg.data.tp.datname));
+				sizeof(mesg.data.ix.datname));
 
-		log_trace("Queueing index [%u] for table %s [%u] db \"%s\"",
-				  mesg.data.tp.oid,
+		log_trace("Queueing index [%u] for table %s [%u] db \"%s\" "
+				  "with %d parallel workers",
+				  mesg.data.ix.oid,
 				  tableSpecs->sourceTable->qname,
 				  tableSpecs->sourceTable->oid,
-				  mesg.data.tp.datname);
+				  mesg.data.ix.datname,
+				  mesg.data.ix.workers);
 
 		if (!queue_send(&(specs->indexQueue), &mesg))
 		{
 			/* errors have already been logged */
+			free(indexArray.array);
 			return false;
 		}
 	}
 
+	free(indexArray.array);
+
 	return true;
+}
+
+
+/*
+ * copydb_table_index_workers shares --index-cpus, less one CPU per index
+ * build, across the table's non-partial index builds as parallel workers,
+ * capped by the target's max_parallel_workers, then orders the array so that
+ * the builds with workers are queued first: they start together and share
+ * their scan of the table.
+ */
+static bool
+copydb_table_index_workers(CopyDataSpec *specs, IndexOIDArray *indexArray)
+{
+	int count = indexArray->count;
+
+	if (specs->indexCpus <= 0 || count == 0)
+	{
+		return true;
+	}
+
+	int builds = 0;
+
+	for (int i = 0; i < count; i++)
+	{
+		if (indexArray->array[i].builds)
+		{
+			++builds;
+		}
+	}
+
+	int workersFree = specs->indexCpus - builds;
+
+	if (specs->targetMaxParallelWorkers >= 0 &&
+		workersFree > specs->targetMaxParallelWorkers)
+	{
+		workersFree = specs->targetMaxParallelWorkers;
+	}
+
+	int64_t *bytes = (int64_t *) calloc(count, sizeof(int64_t));
+	bool *eligible = (bool *) calloc(count, sizeof(bool));
+	int *workers = (int *) calloc(count, sizeof(int));
+
+	if (bytes == NULL || eligible == NULL || workers == NULL)
+	{
+		log_error(ALLOCATION_FAILED_ERROR);
+		free(bytes);
+		free(eligible);
+		free(workers);
+		return false;
+	}
+
+	for (int i = 0; i < count; i++)
+	{
+		bytes[i] = indexArray->array[i].bytes;
+		eligible[i] = indexArray->array[i].eligible;
+	}
+
+	bool success = index_workers_allocate(bytes, eligible, count,
+										  workersFree,
+										  specs->indexMaxWorkersPerBuild,
+										  workers);
+
+	for (int i = 0; success && i < count; i++)
+	{
+		indexArray->array[i].workers = workers[i];
+	}
+
+	free(bytes);
+	free(eligible);
+	free(workers);
+
+	if (success)
+	{
+		qsort(indexArray->array, count, sizeof(IndexQueueEntry),
+			  copydb_index_queue_cmp);
+	}
+
+	return success;
+}
+
+
+/*
+ * copydb_set_index_build_workers sets max_parallel_maintenance_workers for the
+ * next index build on this connection. The connection may have built another
+ * index before, so a build without workers resets the setting to the
+ * connection's default.
+ */
+static bool
+copydb_set_index_build_workers(CopyDataSpec *specs, PGSQL *dst, int workers)
+{
+	char sql[BUFSIZE] = { 0 };
+
+	if (workers > 0)
+	{
+		sformat(sql, sizeof(sql),
+				"SET max_parallel_maintenance_workers TO %d",
+				workers);
+	}
+	else if (specs->indexCpus > 0)
+	{
+		strlcpy(sql, "RESET max_parallel_maintenance_workers", sizeof(sql));
+	}
+	else
+	{
+		return true;
+	}
+
+	return pgsql_execute(dst, sql);
+}
+
+
+/*
+ * copydb_read_target_max_parallel_workers reads max_parallel_workers on the
+ * target once, before the COPY processes start, so that one table's index
+ * builds never ask for more parallel workers than the target has. When it
+ * can not be read, index builds get no parallel workers.
+ */
+bool
+copydb_read_target_max_parallel_workers(CopyDataSpec *specs)
+{
+	if (specs->indexCpus <= 0)
+	{
+		return true;
+	}
+
+	PGSQL dst = { 0 };
+	SingleValueResultContext context = { { 0 }, PGSQL_RESULT_INT, false };
+
+	bool success =
+		pgsql_init(&dst, specs->connStrings.target_pguri, PGSQL_CONN_TARGET) &&
+		pgsql_execute_with_params(&dst,
+								  "select current_setting('max_parallel_workers')::int",
+								  0, NULL, NULL,
+								  &context, &parseSingleValueResult) &&
+		context.parsedOk;
+
+	(void) pgsql_finish(&dst);
+
+	if (success)
+	{
+		specs->targetMaxParallelWorkers = context.intVal;
+	}
+	else
+	{
+		log_warn("Failed to read max_parallel_workers on the target, "
+				 "index builds get no parallel workers");
+		specs->targetMaxParallelWorkers = 0;
+	}
+
+	log_info("Index builds share up to %d CPUs per table, "
+			 "the target has max_parallel_workers %d",
+			 specs->indexCpus,
+			 specs->targetMaxParallelWorkers);
+
+	return true;
+}
+
+
+/*
+ * copydb_index_queue_cmp orders index builds by parallel workers, then size,
+ * both descending.
+ */
+static int
+copydb_index_queue_cmp(const void *a, const void *b)
+{
+	const IndexQueueEntry *x = (const IndexQueueEntry *) a;
+	const IndexQueueEntry *y = (const IndexQueueEntry *) b;
+
+	if (x->workers != y->workers)
+	{
+		return y->workers - x->workers;
+	}
+
+	if (x->bytes != y->bytes)
+	{
+		return y->bytes > x->bytes ? 1 : -1;
+	}
+
+	return 0;
 }
 
 
@@ -782,7 +996,24 @@ copydb_add_table_indexes_hook(void *ctx, SourceIndex *index)
 	QueueTableIndexesContext *context = (QueueTableIndexesContext *) ctx;
 	IndexOIDArray *indexArray = context->indexArray;
 
-	indexArray->array[(indexArray->count)++] = index->indexOid;
+	/*
+	 * copydb_create_index only creates the index of a UNIQUE or PRIMARY KEY
+	 * constraint, other constraints build theirs with ALTER TABLE.
+	 */
+	bool builds =
+		index->constraintOid == 0 || index->isPrimary || index->isUnique;
+
+	/*
+	 * An index of unknown size comes from a catalog written by an older
+	 * pgcopydb, which did not record partial indexes either: no workers.
+	 */
+	indexArray->array[(indexArray->count)++] = (IndexQueueEntry) {
+		.oid = index->indexOid,
+		.bytes = index->indexBytes,
+		.builds = builds,
+		.eligible = builds && !index->isPartial && index->indexBytes >= 0,
+		.workers = 0
+	};
 
 	return true;
 }
@@ -898,7 +1129,8 @@ copydb_copy_all_indexes_hook(void *ctx, SourceIndex *index)
 
 	QMessage mesg = {
 		.type = QMSG_TYPE_INDEXOID,
-		.data.oid = index->indexOid
+		.data.ix.oid = index->indexOid,
+		.data.ix.workers = 0
 	};
 
 	log_trace("Queueing index %s [%u]", index->indexQname, index->indexOid);
@@ -920,7 +1152,8 @@ bool
 copydb_create_index(CopyDataSpec *specs,
 					PGSQL *dst,
 					SourceIndex *index,
-					bool ifNotExists)
+					bool ifNotExists,
+					int workers)
 {
 	CopyIndexSpec indexSpecs = { .sourceIndex = index };
 	CopyIndexSummary *indexSummary = &(indexSpecs.summary);
@@ -978,11 +1211,19 @@ copydb_create_index(CopyDataSpec *specs,
 
 		if (specs->datname[0] != '\0')
 		{
-			log_notice("%s: %s", specs->datname, indexSummary->command);
+			log_notice("%s: %s (%d parallel workers)",
+					   specs->datname, indexSummary->command, workers);
 		}
 		else
 		{
-			log_notice("%s", indexSummary->command);
+			log_notice("%s (%d parallel workers)",
+					   indexSummary->command, workers);
+		}
+
+		if (!copydb_set_index_build_workers(specs, dst, workers))
+		{
+			/* errors have already been logged */
+			return false;
 		}
 
 		if (!pgsql_execute(dst, indexSummary->command))
