@@ -696,6 +696,8 @@ static int copydb_index_queue_cmp(const void *a, const void *b);
 static bool copydb_set_index_build_workers(CopyDataSpec *specs,
 										   PGSQL *dst,
 										   int workers);
+static uint64_t copydb_index_build_maintenance_work_mem(CopyDataSpec *specs,
+														int workers);
 
 typedef struct QueueTableIndexesContext
 {
@@ -917,7 +919,36 @@ copydb_set_index_build_workers(CopyDataSpec *specs, PGSQL *dst, int workers)
 		return true;
 	}
 
+	if (!pgsql_execute(dst, sql))
+	{
+		/* errors have already been logged */
+		return false;
+	}
+
+	uint64_t mwm = copydb_index_build_maintenance_work_mem(specs, workers);
+
+	sformat(sql, sizeof(sql), "SET maintenance_work_mem TO '%llu kB'",
+			(unsigned long long) (mwm / 1024));
+
 	return pgsql_execute(dst, sql);
+}
+
+
+/*
+ * copydb_index_build_maintenance_work_mem returns maintenance_work_mem for an
+ * index build. --maintenance-work-mem is per process, and a parallel build
+ * shares its budget between the leader and its workers, so a build with N
+ * workers gets N + 1 times the value, up to the Postgres maximum.
+ */
+static uint64_t
+copydb_index_build_maintenance_work_mem(CopyDataSpec *specs, int workers)
+{
+	uint64_t base = specs->maintenanceWorkMem > 0
+					? specs->maintenanceWorkMem
+					: DEFAULT_MAINTENANCE_WORK_MEM;
+	uint64_t mwm = base * (uint64_t) (workers > 0 ? workers + 1 : 1);
+
+	return mwm > MAX_MAINTENANCE_WORK_MEM ? MAX_MAINTENANCE_WORK_MEM : mwm;
 }
 
 
@@ -1214,15 +1245,22 @@ copydb_create_index(CopyDataSpec *specs,
 			return false;
 		}
 
+		char mwmPretty[NAMEDATALEN] = { 0 };
+
+		(void) pretty_print_bytes(mwmPretty, sizeof(mwmPretty),
+								  copydb_index_build_maintenance_work_mem(specs,
+																		  workers));
+
 		if (specs->datname[0] != '\0')
 		{
-			log_notice("%s: %s (%d parallel workers)",
-					   specs->datname, indexSummary->command, workers);
+			log_notice("%s: %s (%d parallel workers, maintenance_work_mem %s)",
+					   specs->datname, indexSummary->command, workers,
+					   mwmPretty);
 		}
 		else
 		{
-			log_notice("%s (%d parallel workers)",
-					   indexSummary->command, workers);
+			log_notice("%s (%d parallel workers, maintenance_work_mem %s)",
+					   indexSummary->command, workers, mwmPretty);
 		}
 
 		if (!copydb_set_index_build_workers(specs, dst, workers))

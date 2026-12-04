@@ -1959,6 +1959,7 @@ multidb_init_index_entry(MultiDbEntry *entry, CopyDataSpec *parentSpecs,
 	dbSpecs->indexCpus = parentSpecs->indexCpus;
 	dbSpecs->indexMaxWorkersPerBuild = parentSpecs->indexMaxWorkersPerBuild;
 	dbSpecs->targetMaxParallelWorkers = parentSpecs->targetMaxParallelWorkers;
+	dbSpecs->maintenanceWorkMem = parentSpecs->maintenanceWorkMem;
 	dbSpecs->allDatabases = false;
 
 	/* queues inherited from parent — index/vacuum workers enqueue into them */
@@ -2258,6 +2259,7 @@ multidb_init_entry(MultiDbEntry *entry, CopyDataSpec *parentSpecs,
 	dbSpecs->indexCpus = parentSpecs->indexCpus;
 	dbSpecs->indexMaxWorkersPerBuild = parentSpecs->indexMaxWorkersPerBuild;
 	dbSpecs->targetMaxParallelWorkers = parentSpecs->targetMaxParallelWorkers;
+	dbSpecs->maintenanceWorkMem = parentSpecs->maintenanceWorkMem;
 	dbSpecs->estimateTableSizes = parentSpecs->estimateTableSizes;
 	dbSpecs->allDatabases = false;  /* per-db context, not the global flag */
 
@@ -2643,6 +2645,7 @@ multidb_init_db_specs(CopyDataSpec *dbSpecs,
 	dbSpecs->indexCpus = parent->indexCpus;
 	dbSpecs->indexMaxWorkersPerBuild = parent->indexMaxWorkersPerBuild;
 	dbSpecs->targetMaxParallelWorkers = parent->targetMaxParallelWorkers;
+	dbSpecs->maintenanceWorkMem = parent->maintenanceWorkMem;
 	dbSpecs->estimateTableSizes = parent->estimateTableSizes;
 	dbSpecs->extRequirements = parent->extRequirements;
 

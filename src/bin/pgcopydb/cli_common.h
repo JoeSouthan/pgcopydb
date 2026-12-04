@@ -60,6 +60,7 @@ typedef struct CopyDBOptions
 
 	int indexCpus;
 	int indexMaxWorkersPerBuild;
+	uint64_t maintenanceWorkMem;
 
 	RestoreOptions restoreOptions;
 
@@ -158,6 +159,8 @@ bool cli_parse_bytes_pretty(const char *byteString,
 							uint64_t *bytes,
 							char *bytesPretty,
 							size_t bytesPrettySize);
+
+bool cli_parse_maintenance_work_mem(const char *value, uint64_t *bytes);
 
 bool cli_prepare_pguris(ConnStrings *connStrings);
 

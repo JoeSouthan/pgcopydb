@@ -348,6 +348,7 @@ typedef struct CopyDataSpec
 	int indexCpus;                 /* CPUs for one table's index builds */
 	int indexMaxWorkersPerBuild;
 	int targetMaxParallelWorkers;  /* -1 until read from the target */
+	uint64_t maintenanceWorkMem;   /* bytes, per process */
 
 	Queue preDataQueue;         /* for --all-databases Phase I parallel pre-data */
 	Queue copyQueue;
@@ -368,6 +369,8 @@ typedef struct CopyDataSpec
 extern GUC srcSettings95[];
 extern GUC srcSettings[];
 extern GUC dstSettings[];
+
+void copydb_set_maintenance_work_mem(uint64_t bytes);
 
 /* copydb.h */
 void cli_copy_prepare_specs(CopyDataSpec *copySpecs, CopyDataSection section);

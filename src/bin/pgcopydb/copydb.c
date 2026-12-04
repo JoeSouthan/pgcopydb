@@ -44,13 +44,35 @@ GUC srcSettings[] = {
  */
 GUC dstSettings[] = {
 	COMMON_GUC_SETTINGS,
-	{ "maintenance_work_mem", "'1 GB'" },
+	{ "maintenance_work_mem", "'1048576 kB'" },
 	{ "synchronous_commit", "'off'" },
 	{ "statement_timeout", "0" },
 	{ "lock_timeout", "0" },
 	{ "idle_in_transaction_session_timeout", "0" },
 	{ NULL, NULL },
 };
+
+
+/*
+ * copydb_set_maintenance_work_mem replaces the maintenance_work_mem value of
+ * dstSettings. Called before any sub-process starts, so they all inherit it.
+ */
+void
+copydb_set_maintenance_work_mem(uint64_t bytes)
+{
+	static char value[NAMEDATALEN] = { 0 };
+
+	sformat(value, sizeof(value), "'%llu kB'",
+			(unsigned long long) (bytes / 1024));
+
+	for (int i = 0; dstSettings[i].name != NULL; i++)
+	{
+		if (strcmp(dstSettings[i].name, "maintenance_work_mem") == 0)
+		{
+			dstSettings[i].value = value;
+		}
+	}
+}
 
 
 /*
@@ -544,6 +566,7 @@ copydb_init_specs(CopyDataSpec *specs,
 		.indexCpus = options->indexCpus,
 		.indexMaxWorkersPerBuild = options->indexMaxWorkersPerBuild,
 		.targetMaxParallelWorkers = -1,
+		.maintenanceWorkMem = options->maintenanceWorkMem,
 
 		.preDataQueue = { NULL, -1 },
 		.vacuumQueue = { NULL, -1 },
@@ -562,6 +585,11 @@ copydb_init_specs(CopyDataSpec *specs,
 
 	/* copy the structure as a whole memory area to the target place */
 	*specs = tmpCopySpecs;
+
+	if (specs->maintenanceWorkMem > 0)
+	{
+		(void) copydb_set_maintenance_work_mem(specs->maintenanceWorkMem);
+	}
 
 	/* now compute some global paths that are needed for pgcopydb */
 	if (!copydb_prepare_dump_paths(&(specs->cfPaths), &(specs->dumpPaths)))
