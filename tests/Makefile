@@ -6,14 +6,15 @@ export PGVERSION
 BUILD_ARGS = --build-arg PGVERSION=$(PGVERSION)
 
 all: pagila pagila-multi-steps blobs unit filtering extensions \
-	 partitioned-target all-databases \
+	 partitioned-target all-databases target-resume-recovery \
 	 cdc-wal2json cdc-test-decoding cdc-endpos-mid-txn cdc-low-level \
 	 cdc-replica-identity-index cdc-partitioned-target cdc-matview \
 	 cdc-endpos-in-multi-wal-txn cdc-file-rotation cdc-file-rotation-live cdc-concurrent-backlog cdc-copy-multi-insert cdc-origin-abort defer-validate-fks \
-	 follow-defer-validate-fks \
+	 follow-defer-validate-fks resume-after-failure follow-catalog-lock-race \
 	 cdc-pgoutput cdc-filtering-pgoutput \
 	 follow-wal2json follow-9.6 follow-data-only \
-	 follow-pgoutput follow-filtering \
+	 follow-pgoutput follow-filtering split-table-resume \
+	 orphaned-target-backend orphaned-target-ddl cdc-receive-drain-error cdc-keepalive-open-txn \
 	 toc-coverage;
 
 # Unlike every other test target, this needs no docker image and no
@@ -43,6 +44,9 @@ filtering: build
 	$(MAKE) -C $@
 
 partitioned-target: build
+	$(MAKE) -C $@
+
+target-resume-recovery: build
 	$(MAKE) -C $@
 
 extensions: build
@@ -102,10 +106,22 @@ defer-validate-fks: build
 follow-defer-validate-fks: build
 	$(MAKE) -C $@
 
+resume-after-failure: build
+	$(MAKE) -C $@
+
+follow-catalog-lock-race: build
+	$(MAKE) -C $@
+
 cdc-pgoutput: build
 	$(MAKE) -C $@
 
 cdc-filtering-pgoutput: build
+	$(MAKE) -C $@
+
+cdc-receive-reconnect-dying-source: build
+	$(MAKE) -C $@
+
+cdc-receive-status-interval: build
 	$(MAKE) -C $@
 
 follow-pgoutput: build
@@ -138,6 +154,21 @@ cdc-commit-order-resume: build
 # Benchmark, not a pass/fail test -- not part of the CI matrix, run it
 # locally to measure apply throughput under a burst of small transactions.
 benchmark-apply: build
+	$(MAKE) -C $@
+
+split-table-resume: build
+	$(MAKE) -C $@
+
+orphaned-target-backend: build
+	$(MAKE) -C $@
+
+orphaned-target-ddl: build
+	$(MAKE) -C $@
+
+cdc-keepalive-open-txn: build
+	$(MAKE) -C $@
+
+cdc-receive-drain-error: build
 	$(MAKE) -C $@
 
 timescaledb: build
@@ -173,14 +204,14 @@ clean-images:
 	-docker rmi pagila multi 2>/dev/null; true
 
 .PHONY: all build build-pagila build-multi force-build clean-images
-.PHONY: pagila pagila-multi-steps blobs unit filtering partitioned-target extensions
+.PHONY: pagila pagila-multi-steps blobs unit filtering partitioned-target extensions target-resume-recovery
 .PHONY: toc-coverage
 .PHONY: all-databases three-databases
 .PHONY: cdc-wal2json cdc-test-decoding cdc-endpos-mid-txn cdc-low-level cdc-replica-identity-index cdc-partitioned-target
 .PHONY: cdc-endpos-in-multi-wal-txn cdc-file-rotation cdc-file-rotation-live cdc-concurrent-backlog cdc-copy-multi-insert cdc-origin-abort
-.PHONY: defer-validate-fks follow-defer-validate-fks
+.PHONY: defer-validate-fks follow-defer-validate-fks resume-after-failure follow-catalog-lock-race
 .PHONY: cdc-pgoutput cdc-filtering-pgoutput follow-pgoutput follow-filtering
-.PHONY: follow-wal2json follow-9.6
+.PHONY: follow-wal2json follow-9.6 split-table-resume orphaned-target-backend orphaned-target-ddl cdc-receive-status-interval cdc-receive-reconnect-dying-source cdc-receive-drain-error cdc-keepalive-open-txn
 .PHONY: follow-endpos-tail follow-endpos-quiet-tail follow-ddl-message-stall
 .PHONY: follow-restart follow-restart-rotation
 .PHONY: cdc-interleaved-commits cdc-commit-order-resume

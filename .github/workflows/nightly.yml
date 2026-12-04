@@ -113,10 +113,18 @@ jobs:
           - blobs
           - filtering
           - partitioned-target
+          - target-resume-recovery
           - extensions
           - timescaledb
           - all-databases
           - three-databases
+          - split-table-resume
+          - orphaned-target-backend
+          - orphaned-target-ddl
+          - cdc-keepalive-open-txn
+          - cdc-receive-status-interval
+          - cdc-receive-reconnect-dying-source
+          - cdc-receive-drain-error
           - cdc-low-level
           - cdc-test-decoding
           - cdc-endpos-mid-txn

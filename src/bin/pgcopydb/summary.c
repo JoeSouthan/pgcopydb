@@ -409,6 +409,124 @@ summary_delete_incomplete_table_copy(DatabaseCatalog *catalog)
 
 
 /*
+ * summary_execute_statements runs each statement of the list, under the
+ * catalog semaphore.
+ */
+static bool
+summary_execute_statements(DatabaseCatalog *catalog,
+						   const char *caller,
+						   char **sqls,
+						   int count)
+{
+	sqlite3 *db = catalog->db;
+
+	if (db == NULL)
+	{
+		log_error("BUG: %s: db is NULL", caller);
+		return false;
+	}
+
+	if (!semaphore_lock(&(catalog->sema)))
+	{
+		/* errors have already been logged */
+		return false;
+	}
+
+	for (int i = 0; i < count; i++)
+	{
+		SQLiteQuery query = { 0 };
+
+		if (!catalog_sql_prepare(db, sqls[i], &query) ||
+			!catalog_sql_execute_once(&query))
+		{
+			/* errors have already been logged */
+			(void) semaphore_unlock(&(catalog->sema));
+			return false;
+		}
+	}
+
+	(void) semaphore_unlock(&(catalog->sema));
+
+	return true;
+}
+
+
+/*
+ * summary_reset_split_tables forgets the parts of a split table that has only
+ * some parts done, so that all of them are copied again after its TRUNCATE,
+ * and clears s_table_parts_done, whose pids belong to a previous run.
+ */
+bool
+summary_reset_split_tables(DatabaseCatalog *catalog)
+{
+	char *sqls[] = {
+		/* a part can commit its COPY and die before its done row is written */
+		"delete from summary "
+		" where tableoid in "
+		"       (select p.oid "
+		"          from s_table_part p "
+		"               left join summary s "
+		"                      on s.tableoid = p.oid "
+		"                     and s.partnum = p.partnum "
+		"                     and s.pid > 0 and s.done_time_epoch > 0 "
+		"      group by p.oid "
+		"        having count(s.tableoid) between 1 and count(*) - 1)",
+
+		"delete from s_table_parts_done"
+	};
+
+	return summary_execute_statements(catalog,
+									  "summary_reset_split_tables",
+									  sqls,
+									  sizeof(sqls) / sizeof(sqls[0]));
+}
+
+
+/*
+ * summary_delete_incomplete_index_build removes the index rows a previous run
+ * left without a done time, for the reason given at
+ * summary_delete_incomplete_table_copy: their pid may be reused (#692).
+ */
+bool
+summary_delete_incomplete_index_build(DatabaseCatalog *catalog)
+{
+	char *sqls[] = {
+		"delete from summary "
+		" where indexoid is not null "
+		"   and done_time_epoch is null"
+	};
+
+	return summary_execute_statements(catalog,
+									  "summary_delete_incomplete_index_build",
+									  sqls,
+									  sizeof(sqls) / sizeof(sqls[0]));
+}
+
+
+/*
+ * summary_delete_all_table_indexes_done forgets the previous run's constraint
+ * builder of each table, and the constraints it left unfinished, so that a
+ * resumed run elects one again; done constraints are skipped by done time.
+ */
+bool
+summary_delete_all_table_indexes_done(DatabaseCatalog *catalog)
+{
+	char *sqls[] = {
+		"delete from s_table_indexes_done",
+
+		"delete from summary "
+		" where conoid is not null "
+		"   and done_time_epoch is null"
+	};
+
+	return summary_execute_statements(catalog,
+									  "summary_delete_all_table_indexes_done",
+									  sqls,
+									  sizeof(sqls) / sizeof(sqls[0]));
+}
+
+
+/*
  * summary_add_table INSERTs a SourceTable summary entry to our internal
  * catalogs database.
  */
@@ -946,8 +1064,13 @@ summary_add_vacuum(DatabaseCatalog *catalog, CopyTableDataSpec *tableSpecs)
 		return false;
 	}
 
+	/*
+	 * A --resume re-vacuums a table whose prior-run summary row still exists;
+	 * vacuum_summary is unique(tableoid), so replace the stale row rather than
+	 * failing the insert. Mirrors summary_add_table's insert-or-replace.
+	 */
 	char *sql =
-		"insert into vacuum_summary(pid, tableoid, start_time_epoch)"
+		"insert or replace into vacuum_summary(pid, tableoid, start_time_epoch)"
 		"values($1, $2, $3)";
 
 	if (!semaphore_lock(&(catalog->sema)))
@@ -994,6 +1117,87 @@ summary_add_vacuum(DatabaseCatalog *catalog, CopyTableDataSpec *tableSpecs)
 	}
 
 	(void) semaphore_unlock(&(catalog->sema));
+
+	return true;
+}
+
+
+/*
+ * summary_vacuum_is_done sets isDone to true when a previous run has already
+ * vacuumed the given table.
+ */
+bool
+summary_vacuum_is_done(DatabaseCatalog *catalog, uint32_t tableOid, bool *isDone)
+{
+	sqlite3 *db = catalog->db;
+
+	if (db == NULL)
+	{
+		log_error("BUG: summary_vacuum_is_done: db is NULL");
+		return false;
+	}
+
+	char *sql =
+		"select count(*) from vacuum_summary "
+		" where tableoid = $1 and done_time_epoch is not null";
+
+	if (!semaphore_lock(&(catalog->sema)))
+	{
+		/* errors have already been logged */
+		return false;
+	}
+
+	int count = 0;
+
+	SQLiteQuery query = {
+		.context = &count,
+		.fetchFunction = &summary_vacuum_is_done_fetch
+	};
+
+	if (!catalog_sql_prepare(db, sql, &query))
+	{
+		/* errors have already been logged */
+		(void) semaphore_unlock(&(catalog->sema));
+		return false;
+	}
+
+	BindParam params[] = {
+		{ BIND_PARAMETER_TYPE_INT64, "tableoid", tableOid, NULL }
+	};
+
+	int paramCount = sizeof(params) / sizeof(params[0]);
+
+	if (!catalog_sql_bind(&query, params, paramCount))
+	{
+		/* errors have already been logged */
+		(void) semaphore_unlock(&(catalog->sema));
+		return false;
+	}
+
+	if (!catalog_sql_execute_once(&query))
+	{
+		/* errors have already been logged */
+		(void) semaphore_unlock(&(catalog->sema));
+		return false;
+	}
+
+	(void) semaphore_unlock(&(catalog->sema));
+
+	*isDone = count > 0;
+
+	return true;
+}
+
+
+/*
+ * summary_vacuum_is_done_fetch fetches the count of summary_vacuum_is_done.
+ */
+bool
+summary_vacuum_is_done_fetch(SQLiteQuery *query)
+{
+	int *count = (int *) query->context;
+
+	*count = sqlite3_column_int(query->ppStmt, 0);
 
 	return true;
 }
@@ -1541,9 +1745,20 @@ summary_add_constraint(DatabaseCatalog *catalog, CopyIndexSpec *indexSpecs)
 		return false;
 	}
 
+	/*
+	 * Claim the constraint summary for the current worker: a --resume run (or an
+	 * in-process replay) finds the unfinished row a prior attempt left behind and
+	 * takes ownership of it, so summary_finish_constraint's pid-filtered UPDATE
+	 * matches. Without the upsert the stale pid survives, done_time is never set,
+	 * and post-data pg_restore re-adds the already-created constraint.
+	 */
 	char *sql =
-		"insert or ignore into summary(pid, conoid, start_time_epoch, command)"
-		"values($1, $2, $3, $4)";
+		"insert into summary(pid, conoid, start_time_epoch, command)"
+		"values($1, $2, $3, $4) "
+		"on conflict(conoid) where conoid is not null do update set "
+		"  pid              = excluded.pid, "
+		"  start_time_epoch = excluded.start_time_epoch, "
+		"  command          = excluded.command";
 
 	if (!semaphore_lock(&(catalog->sema)))
 	{
@@ -2404,13 +2619,14 @@ summary_table_fetch_count_indexes_left(SQLiteQuery *query)
 
 
 /*
- * summary_add_table_indexes_done registers the first pid that sees all tables
- * indexes are done, using SQLite insert-or-ignore returning facility to ensure
- * concurrency control.
+ * summary_add_table_indexes_done registers the first pid that sees all table
+ * indexes done; only the call whose insert-or-ignore adds the row is elected,
+ * so a worker that sees it again for another index of the table is not.
  */
 bool
 summary_add_table_indexes_done(DatabaseCatalog *catalog,
-							   CopyTableDataSpec *tableSpecs)
+							   CopyTableDataSpec *tableSpecs,
+							   bool *elected)
 {
 	sqlite3 *db = catalog->db;
 
@@ -2456,13 +2672,15 @@ summary_add_table_indexes_done(DatabaseCatalog *catalog,
 		return false;
 	}
 
-	/* now execute the query, which return exactly one row */
+	/* now execute the query, which does not return any row */
 	if (!catalog_sql_execute_once(&query))
 	{
 		/* errors have already been logged */
 		(void) semaphore_unlock(&(catalog->sema));
 		return false;
 	}
+
+	*elected = sqlite3_changes(db) == 1;
 
 	(void) semaphore_unlock(&(catalog->sema));
 

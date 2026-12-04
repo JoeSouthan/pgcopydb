@@ -503,6 +503,31 @@ log_connection_error(PGconn *connection, int logLevel)
 
 
 /*
+ * A target backend whose client vanished without FIN or RST keeps its locks
+ * until the server notices: 70 s with these, about 2 h at kernel defaults.
+ */
+static GUC targetKeepaliveSettings[] = {
+	{ "tcp_keepalives_idle", "10" },
+	{ "tcp_keepalives_interval", "10" },
+	{ "tcp_keepalives_count", "6" },
+	{ NULL, NULL }
+};
+
+/*
+ * A target backend running a statement does not read from its client, so the
+ * keepalives above do not end it: a CREATE INDEX or ALTER TABLE ADD CONSTRAINT
+ * whose client died runs to completion and commits work that the catalogs
+ * never record as done. Since Postgres 14 the server can check the client
+ * socket while it runs a statement, and cancel the statement once the client
+ * is gone.
+ */
+static GUC targetClientCheckSettings[] = {
+	{ "client_connection_check_interval", "'10s'" },
+	{ NULL, NULL }
+};
+
+
+/*
  * pgsql_open_connection opens a PostgreSQL connection, given a PGSQL client
  * instance. If a connection is already open in the client (it's not NULL),
  * then this errors, unless we are inside a transaction opened by pgsql_begin.
@@ -627,6 +652,28 @@ pgsql_open_connection(PGSQL *pgsql)
 	PQsetNoticeProcessor(pgsql->connection,
 						 &pgAutoCtlDefaultNoticeProcessor,
 						 NULL);
+
+	/* a single-statement connection would close after the first SET */
+	if (pgsql->connectionType == PGSQL_CONN_TARGET)
+	{
+		ConnectionStatementType statementType = pgsql->connectionStatementType;
+
+		pgsql->connectionStatementType = PGSQL_CONNECTION_MULTI_STATEMENT;
+		bool keepalivesSet = pgsql_set_gucs(pgsql, targetKeepaliveSettings);
+		bool clientCheckSet =
+			keepalivesSet &&
+			(PQserverVersion(pgsql->connection) < 140000 ||
+			 pgsql_set_gucs(pgsql, targetClientCheckSettings));
+		pgsql->connectionStatementType = statementType;
+
+		if (!keepalivesSet || !clientCheckSet)
+		{
+			log_error("Failed to set TCP keepalives or the client connection "
+					  "check on the target connection, see above for details");
+			pgsql_finish(pgsql);
+			return NULL;
+		}
+	}
 
 	return pgsql->connection;
 }
@@ -5432,6 +5479,39 @@ pgsql_start_replication(LogicalStreamClient *client)
 		return false;
 	}
 
+	/*
+	 * A receive slowed by its spool answers keepalive requests late, so send
+	 * status on our own within half of wal_sender_timeout. PG9.6 walsenders
+	 * run no SQL.
+	 */
+	if (PQserverVersion(pgsql->connection) >= 100000)
+	{
+		SingleValueResultContext context = { { 0 }, PGSQL_RESULT_INT, false };
+		const char *sql =
+			"select setting::int from pg_settings "
+			"where name = 'wal_sender_timeout'";
+
+		if (!pgsql_execute_with_params(pgsql, sql, 0, NULL, NULL,
+									   &context, &parseSingleValueResult) ||
+			!context.parsedOk)
+		{
+			log_error("Failed to read wal_sender_timeout from the source");
+			destroyPQExpBuffer(query);
+			return false;
+		}
+
+		int interval = Max(context.intVal / 2, 1);
+
+		if (context.intVal > 0 && interval < client->standby_message_timeout)
+		{
+			client->standby_message_timeout = interval;
+
+			log_info("Sending standby status every %d ms, "
+					 "wal_sender_timeout is %d ms",
+					 interval, context.intVal);
+		}
+	}
+
 	log_sql("%s", query->data);
 
 	PGresult *res = PQexec(pgsql->connection, query->data);
@@ -5447,6 +5527,7 @@ pgsql_start_replication(LogicalStreamClient *client)
 		return false;
 	}
 
+	PQclear(res);
 	log_sql("streaming initiated");
 
 	destroyPQExpBuffer(query);
@@ -5851,7 +5932,9 @@ pgsql_stream_logical(LogicalStreamClient *client, LogicalStreamContext *context)
 	res = PQgetResult(conn);
 	if (PQresultStatus(res) == PGRES_COPY_OUT)
 	{
+		/* the error label clears res again when the drain fails */
 		PQclear(res);
+		res = NULL;
 
 		/*
 		 * We're doing a client-initiated clean exit and have sent CopyDone to
@@ -5896,6 +5979,7 @@ pgsql_stream_logical(LogicalStreamClient *client, LogicalStreamContext *context)
 		goto error;
 	}
 
+	PQclear(res);
 	clear_results(pgsql);
 	pgsql_finish(pgsql);
 
